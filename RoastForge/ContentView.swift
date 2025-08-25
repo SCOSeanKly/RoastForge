@@ -9,7 +9,7 @@ import SwiftUI
 import PhotosUI
 import Combine
 import StoreKit
-// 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
+import UIKit
 
 // MARK: - Root with Tabs
 struct RootView: View {
@@ -200,6 +200,7 @@ enum RoastTheme: String, CaseIterable, Codable, Hashable {
 @MainActor
 class PremiumManager: NSObject, ObservableObject {
     static let shared = PremiumManager()
+    static let maxFreeCreditsPerDay = 3
     
     @Published var products: [Product] = []
     @Published var purchasedProducts: Set<String> = []
@@ -369,6 +370,52 @@ class PremiumManager: NSObject, ObservableObject {
         
         refreshFreeCredits()
     }
+    
+    // Add receipt validation for security
+    func validateReceipt() async {
+        guard let receiptURL = Bundle.main.appStoreReceiptURL,
+              FileManager.default.fileExists(atPath: receiptURL.path) else {
+            print("No receipt found")
+            return
+        }
+        
+        // In production, validate receipt with your server
+        // This prevents piracy and ensures legitimate purchases
+        await updateCustomerProductStatus()
+    }
+    
+    // Restore purchases functionality
+    func restorePurchases() async {
+        isLoading = true
+        defer { isLoading = false }
+        
+        do {
+            try await AppStore.sync()
+            await updateCustomerProductStatus()
+        } catch {
+            print("Failed to restore purchases: \(error)")
+        }
+    }
+    
+    // Check subscription status
+    func checkSubscriptionStatus() async {
+        for await result in Transaction.currentEntitlements {
+            do {
+                let transaction = try Self.checkVerified(result)
+                if transaction.productID == "roastforge.subscription.monthly" {
+                    // Check if subscription is active
+                    if let expirationDate = transaction.expirationDate,
+                       expirationDate > Date() {
+                        await MainActor.run {
+                            self.hasPremiumThemes = true
+                        }
+                    }
+                }
+            } catch {
+                print("Failed to verify subscription: \(error)")
+            }
+        }
+    }
 }
 
 enum StoreError: Error {
@@ -439,7 +486,7 @@ struct CreateRoastScreen: View {
     @State private var categories: Set<RoastCategory> = [.random]
     @State private var selectedTheme: RoastTheme = .classic
     @State private var count: Int = 1
-    @State private var output: String = ""
+    @State private var outputs: [String] = []
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var showShare = false
@@ -448,6 +495,8 @@ struct CreateRoastScreen: View {
     @State private var showCreditsAlert = false
     @State private var navigateToStore = false
     @State private var showResultOverlay = false
+
+    @State private var copySuccessIndex: Int? = nil
 
     var body: some View {
         NavigationView {
@@ -502,19 +551,20 @@ struct CreateRoastScreen: View {
             StoreScreen().environmentObject(premiumManager)
         }
         .fullScreenCover(isPresented: $showResultOverlay) {
-            RoastResultOverlay(
+            RoastResultOverlayMulti(
                 image: selectedUIImage,
-                text: output,
+                roasts: outputs,
                 intensity: intensity,
                 style: style,
                 categories: Array(categories),
                 theme: selectedTheme,
+                hint: friendHint,
                 onClose: {
                     showResultOverlay = false
+                    outputs = []
+                    copySuccessIndex = nil
                 },
-                onSave: saveToHistory,
-                onShare: shareMeme,
-                onRoulette: roulette
+                onSave: { index in saveToHistory(index: index) }
             )
             .environmentObject(store)
             .environmentObject(premiumManager)
@@ -555,15 +605,28 @@ struct CreateRoastScreen: View {
     }
     
     var creditsDisplay: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                if premiumManager.freeCreditsRemaining > 0 {
-                    Text("🆓 Free roasts today: \(premiumManager.freeCreditsRemaining)")
-                        .font(.caption).foregroundColor(.green)
+        HStack(spacing: 18) {
+            // Free credits flame (daily quota)
+            if premiumManager.freeCreditsRemaining >= 0 {
+                VStack(spacing: 2) {
+                    RoastTokenFlame(
+                        currentTokens: premiumManager.freeCreditsRemaining,
+                        maxTokens: PremiumManager.maxFreeCreditsPerDay
+                    )
+                    Text("Free")
+                        .font(.caption2).foregroundColor(.green)
                 }
-                if premiumManager.credits > 0 {
-                    Text("🔥 Credits: \(premiumManager.credits)")
-                        .font(.caption).foregroundColor(.orange)
+            }
+            // Paid credits flame (purchased)
+            if premiumManager.credits > 0 {
+                VStack(spacing: 2) {
+                    // For maxTokens, use 60 as a reasonable visual scale (update if your max purchase is different)
+                    RoastTokenFlame(
+                        currentTokens: premiumManager.credits,
+                        maxTokens: 60
+                    )
+                    Text("Paid")
+                        .font(.caption2).foregroundColor(.orange)
                 }
             }
             Spacer()
@@ -739,6 +802,7 @@ struct CreateRoastScreen: View {
                        LinearGradient(colors: [.gray, .gray.opacity(0.8)], startPoint: .leading, endPoint: .trailing))
             .clipShape(RoundedRectangle(cornerRadius: 18))
             .shadow(color: .orange.opacity(0.6), radius: 12, x: 0, y: 6)
+            .padding(.bottom, 40)
         }
         .buttonStyle(.plain)
         .disabled(!premiumManager.canGenerate())
@@ -759,56 +823,188 @@ struct CreateRoastScreen: View {
             return
         }
         
-        loading = true; output = ""; errorMessage = nil
+        loading = true
+        outputs = []
+        errorMessage = nil
         
+        // Use a single credit for 5 roasts, or modify as desired
         premiumManager.useCredit()
         
         let cats = categories.isEmpty ? [RoastCategory.random] : Array(categories)
-        let prompt = BuildPrompt.make(intensity: intensity, style: style, categories: cats, theme: selectedTheme, hint: friendHint)
+        
         let imageData = selectedUIImage?.jpegData(compressionQuality: 0.8)
         
         Task {
             do {
-                let text = try await OpenAIService.shared.generateRoast(prompt: prompt, imageData: imageData)
+                // We will generate 5 roasts parallelly
+                var generatedRoasts: [String] = []
+                try await withThrowingTaskGroup(of: String.self) { group in
+                    for _ in 0..<5 {
+                        group.addTask {
+                            let prompt = BuildPrompt.make(intensity: intensity, style: style, categories: cats, theme: selectedTheme, hint: friendHint)
+                            return try await OpenAIService.shared.generateRoast(prompt: prompt, imageData: imageData)
+                        }
+                    }
+                    for try await roast in group {
+                        generatedRoasts.append(roast.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                }
+                
                 await MainActor.run {
                     withAnimation {
-                        self.output = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        self.loading = false
-                        self.showResultOverlay = true
+                        outputs = generatedRoasts
+                        loading = false
+                        showResultOverlay = true
                     }
                 }
             } catch {
                 await MainActor.run {
-                    self.errorMessage = error.localizedDescription
-                    self.loading = false
+                    errorMessage = error.localizedDescription
+                    loading = false
                 }
             }
         }
     }
 
-    func saveToHistory() {
-        let item = RoastItem(id: UUID(), date: Date(), text: output, intensity: intensity, style: style, categories: Array(categories), theme: selectedTheme, imageJPEGData: selectedUIImage?.jpegData(compressionQuality: 0.85))
+    func saveToHistory(index: Int) {
+        guard outputs.indices.contains(index) else { return }
+        let item = RoastItem(id: UUID(), date: Date(), text: outputs[index], intensity: intensity, style: style, categories: Array(categories), theme: selectedTheme, imageJPEGData: selectedUIImage?.jpegData(compressionQuality: 0.85))
         store.add(item)
-    }
-
-    func shareMeme() {
-        let renderer = ImageRenderer(content: MemeCard(image: selectedUIImage, text: output).frame(width: 1080, height: 1350))
-        if let img = renderer.uiImage {
-            ShareSheet.present(items: [img])
-        }
-    }
-
-    func roulette() {
-        withAnimation(.spring()) {
-            intensity = RoastIntensity.allCases.randomElement() ?? .high
-            style = RoastStyle.allCases.randomElement() ?? .caption
-            selectedTheme = RoastTheme.allCases.filter { premiumManager.canUseTheme($0) }.randomElement() ?? .classic
-            if categories.isEmpty { categories.insert(.random) }
-        }
     }
 }
 
-// MARK: - Roast Result Overlay (New Fullscreen Overlay for Roast Result)
+
+
+// MARK: - Roast Result Overlay for Multiple Roasts with Copy
+struct RoastResultOverlayMulti: View {
+    @EnvironmentObject var store: RoastStore
+    @EnvironmentObject var premiumManager: PremiumManager
+    
+    let image: UIImage?
+    let roasts: [String]
+    let intensity: RoastIntensity
+    let style: RoastStyle
+    let categories: [RoastCategory]
+    let theme: RoastTheme
+    let hint: String
+    
+    let onClose: () -> Void
+    let onSave: (Int) -> Void
+    
+    @State private var copySuccessIndex: Int? = nil
+    
+    var body: some View {
+        NavigationView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("🔥 Your Roasts")
+                    .font(.title3.bold())
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                
+                if let ui = image {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(height: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .shadow(radius: 6)
+                        .padding(.bottom, 6)
+                }
+                
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Theme:").bold()
+                        Text("\(theme.emoji) \(theme.rawValue)")
+                    }
+                    if !hint.isEmpty {
+                        HStack {
+                            Text("Hint:").bold()
+                            Text(hint)
+                        }
+                    }
+                }
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 8)
+                
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ForEach(roasts.indices, id: \.self) { idx in
+                            roastCard(index: idx)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+                
+                Spacer()
+            }
+            .padding(16)
+            .background(
+                LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.95)], startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            )
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Close") {
+                        onClose()
+                    }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+    
+    @ViewBuilder
+    func roastCard(index: Int) -> some View {
+        let text = roasts[index]
+        VStack(alignment: .leading, spacing: 6) {
+            Text(text)
+                .font(.callout)
+                .foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            
+            HStack(spacing: 12) {
+                Button(action: {
+                    UIPasteboard.general.string = text
+                    withAnimation {
+                        copySuccessIndex = index
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        withAnimation {
+                            if copySuccessIndex == index {
+                                copySuccessIndex = nil
+                            }
+                        }
+                    }
+                }) {
+                    Label(copySuccessIndex == index ? "Copied!" : "Copy", systemImage: copySuccessIndex == index ? "checkmark.circle.fill" : "doc.on.doc")
+                        .foregroundColor(copySuccessIndex == index ? .green : .orange)
+                }
+                .buttonStyle(PlainButtonStyle())
+                
+                Button(action: {
+                    onSave(index)
+                }) {
+                    Label("Save", systemImage: "tray.and.arrow.down")
+                        .foregroundColor(.red)
+                }
+                .buttonStyle(PlainButtonStyle())
+                
+                Spacer()
+            }
+            .font(.caption)
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .shadow(radius: 6)
+    }
+}
+
+
+
+// MARK: - Roast Result Overlay (Deprecated, kept for reference)
+/*
 struct RoastResultOverlay: View {
     @EnvironmentObject var store: RoastStore
     @EnvironmentObject var premiumManager: PremiumManager
@@ -874,6 +1070,7 @@ struct RoastResultOverlay: View {
         }
     }
 }
+*/
 
 // MARK: - Theme Card Component
 struct ThemeCard: View {
@@ -1655,7 +1852,7 @@ final class OpenAIService {
     static let shared = OpenAIService()
 
     // For production, use environment variable or backend proxy
-    private let apiKey: String = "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"
+   //MARK: API
     private let chatURL = URL(string: "https://api.openai.com/v1/chat/completions")!
 
     func generateRoast(prompt: String, imageData: Data?) async throws -> String {
@@ -2204,166 +2401,6 @@ class NotificationManager {
         UNUserNotificationCenter.current().add(request)
     }
 }
-
-// MARK: - Improved Premium Manager with Receipt Validation
-extension PremiumManager {
-    
-    // Add receipt validation for security
-    func validateReceipt() async {
-        guard let receiptURL = Bundle.main.appStoreReceiptURL,
-              FileManager.default.fileExists(atPath: receiptURL.path) else {
-            print("No receipt found")
-            return
-        }
-        
-        // In production, validate receipt with your server
-        // This prevents piracy and ensures legitimate purchases
-        await updateCustomerProductStatus()
-    }
-    
-    // Restore purchases functionality
-    func restorePurchases() async {
-        isLoading = true
-        defer { isLoading = false }
-        
-        do {
-            try await AppStore.sync()
-            await updateCustomerProductStatus()
-        } catch {
-            print("Failed to restore purchases: \(error)")
-        }
-    }
-    
-    // Check subscription status
-    func checkSubscriptionStatus() async {
-        for await result in Transaction.currentEntitlements {
-            do {
-                let transaction = try Self.checkVerified(result)
-                if transaction.productID == "roastforge.subscription.monthly" {
-                    // Check if subscription is active
-                    if let expirationDate = transaction.expirationDate,
-                       expirationDate > Date() {
-                        await MainActor.run {
-                            self.hasPremiumThemes = true
-                        }
-                    }
-                }
-            } catch {
-                print("Failed to verify subscription: \(error)")
-            }
-        }
-    }
-}
-
-// MARK: - Seasonal Theme Manager
-class SeasonalThemeManager: ObservableObject {
-    static let shared = SeasonalThemeManager()
-    
-    @Published var availableSeasonalThemes: [RoastTheme] = []
-    
-    private init() {
-        updateSeasonalThemes()
-    }
-    
-    func updateSeasonalThemes() {
-        let calendar = Calendar.current
-        let now = Date()
-        let month = calendar.component(.month, from: now)
-        let day = calendar.component(.day, from: now)
-        
-        availableSeasonalThemes = RoastTheme.allCases.filter { theme in
-            switch theme {
-            case .valentine:
-                return (month == 1 && day >= 15) || (month == 2 && day <= 20)
-            case .halloween:
-                return month == 10 || (month == 11 && day <= 5)
-            case .christmas:
-                return month == 12 || (month == 1 && day <= 10)
-            case .newYear:
-                return (month == 12 && day >= 28) || (month == 1 && day <= 7)
-            case .summer:
-                return month >= 6 && month <= 8
-            case .graduation:
-                return month == 5 || month == 6
-            default:
-                return true
-            }
-        }
-        
-        // Notify users about new seasonal themes
-        checkForNewSeasonalThemes()
-    }
-    
-    private func checkForNewSeasonalThemes() {
-        let newThemes = availableSeasonalThemes.filter { theme in
-            theme.isPremium && theme != .classic && theme != .random
-        }
-        
-        for theme in newThemes {
-            NotificationManager.shared.scheduleSeasonalPromotion(theme: theme)
-        }
-    }
-}
-
-// MARK: - User Engagement Manager
-class EngagementManager: ObservableObject {
-    static let shared = EngagementManager()
-    
-    @Published var shouldShowRatingPrompt = false
-    @Published var shouldShowReferralPrompt = false
-    
-    private let roastCountKey = "total_roasts_created"
-    private let appOpenCountKey = "app_open_count"
-    private let lastRatingPromptKey = "last_rating_prompt"
-    
-    private init() {}
-    
-    func trackRoastCreated() {
-        let count = UserDefaults.standard.integer(forKey: roastCountKey) + 1
-        UserDefaults.standard.set(count, forKey: roastCountKey)
-        
-        // Show rating prompt after 5 roasts
-        if count == 5 {
-            shouldShowRatingPrompt = true
-        }
-        
-        // Show referral prompt after 10 roasts
-        if count == 10 {
-            shouldShowReferralPrompt = true
-        }
-        
-        // Track analytics
-        AnalyticsManager.shared.track(event: "total_roasts", parameters: ["count": count])
-    }
-    
-    func trackAppOpen() {
-        let count = UserDefaults.standard.integer(forKey: appOpenCountKey) + 1
-        UserDefaults.standard.set(count, forKey: appOpenCountKey)
-        
-        // Show rating prompt every 20 opens (if not shown recently)
-        if count % 20 == 0 {
-            let lastPrompt = UserDefaults.standard.object(forKey: lastRatingPromptKey) as? Date ?? Date.distantPast
-            if Date().timeIntervalSince(lastPrompt) > 30 * 24 * 60 * 60 { // 30 days
-                shouldShowRatingPrompt = true
-            }
-        }
-    }
-    
-    func ratingPromptShown() {
-        shouldShowRatingPrompt = false
-        UserDefaults.standard.set(Date(), forKey: lastRatingPromptKey)
-    }
-    
-    func requestAppStoreReview() {
-        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-            SKStoreReviewController.requestReview(in: scene)
-        }
-        ratingPromptShown()
-    }
-}
-
-// MARK: - App Store Review Integration
-import StoreKit
 
 // MARK: - Preview Provider
 #Preview("Root View") {
