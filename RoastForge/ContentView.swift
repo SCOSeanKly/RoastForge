@@ -877,7 +877,7 @@ struct CreateRoastScreen: View {
                 ZStack(alignment: .bottomLeading) {
                     Image(uiImage: ui)
                         .resizable().scaledToFill()
-                        .frame(height: 280)
+                        .frame(width: UIScreen.main.bounds.width * 0.95, height: 280)
                         .clipShape(RoundedRectangle(cornerRadius: 20))
                         .overlay(RoundedRectangle(cornerRadius: 20).stroke(.orange, lineWidth: 2))
                     
@@ -901,7 +901,7 @@ struct CreateRoastScreen: View {
             } else {
                 RoundedRectangle(cornerRadius: 20)
                     .fill(.white.opacity(0.06))
-                    .frame(height: 220)
+                    .frame(width: UIScreen.main.bounds.width * 0.95, height: 280)
                     .overlay(
                         VStack(spacing: 10) {
                             Image(systemName: "photo.on.rectangle.angled").font(.system(size: 44))
@@ -2083,9 +2083,6 @@ struct BenefitRow: View {
 
 
 
-
-
-
 // MARK: - Mini Theme Card Component
 struct MiniThemeCard: View {
     let theme: RoastTheme
@@ -2138,12 +2135,16 @@ struct FeatureRow: View {
     }
 }
 
-// MARK: - History Screen (Grid Layout with Modal Detail)
+// MARK: - History Screen (Grid Layout with Modal Detail and Multiple Selection)
 struct HistoryScreen: View {
     @EnvironmentObject var store: RoastStore
     
     // For modal presentation of selected roast
     @State private var selectedItem: RoastItem? = nil
+    
+    // New states for multi-select
+    @State private var selectedIDs: Set<UUID> = []
+    @State private var showDeleteAlert = false
     
     // Define grid columns
     private let columns: [GridItem] = Array(repeating: .init(.flexible(), spacing: 12), count: 3)
@@ -2155,98 +2156,154 @@ struct HistoryScreen: View {
     
     var body: some View {
         NavigationView {
-            if store.history.isEmpty {
-                ContentUnavailableView("No roasts yet", systemImage: "flame", description: Text("Cook one up on the Create tab."))
-                    .padding()
-                    .navigationTitle("🔥 Roast History")
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(Array(store.history.enumerated()), id: \.element.id) { idx, item in
-                            HistoryGridCard(
-                                item: item,
-                                borderColor: borderColors[idx % borderColors.count]
-                            )
-                            .onTapGesture {
-                                selectedItem = item
+            ZStack {
+                if store.history.isEmpty {
+                    ContentUnavailableView("No roasts yet", systemImage: "flame", description: Text("Cook one up on the Create tab."))
+                        .padding()
+                        .navigationTitle("🔥 Roast History")
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 16) {
+                            ForEach(Array(store.history.enumerated()), id: \.element.id) { idx, item in
+                                HistoryGridCard(
+                                    item: item,
+                                    borderColor: borderColors[idx % borderColors.count],
+                                    isSelected: selectedIDs.contains(item.id),
+                                    onSelect: {
+                                        if selectedIDs.contains(item.id) {
+                                            selectedIDs.remove(item.id)
+                                        } else {
+                                            selectedIDs.insert(item.id)
+                                        }
+                                    }
+                                )
+                                .onTapGesture {
+                                    if selectedIDs.isEmpty {
+                                        selectedItem = item
+                                    } else {
+                                        if selectedIDs.contains(item.id) {
+                                            selectedIDs.remove(item.id)
+                                        } else {
+                                            selectedIDs.insert(item.id)
+                                        }
+                                    }
+                                }
                             }
                         }
+                        .padding(16)
                     }
-                    .padding(16)
+                    .navigationTitle("🔥 Roast History")
+                    .sheet(item: $selectedItem) { item in
+                        RoastGridDetailOverlay(item: item)
+                    }
                 }
-                .navigationTitle("🔥 Roast History")
-                .sheet(item: $selectedItem) { item in
-                    RoastGridDetailOverlay(item: item)
+                // Overlay Delete Button (pinned, not scrolling)
+                if !selectedIDs.isEmpty {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button(action: { showDeleteAlert = true }) {
+                                Label("Delete (\(selectedIDs.count))", systemImage: "trash")
+                                    .font(.headline.bold())
+                                    .padding(.horizontal, 24)
+                                    .padding(.vertical, 14)
+                                    .background(Color.red.gradient.opacity(0.95))
+                                    .foregroundColor(.white)
+                                    .clipShape(Capsule())
+                                    .shadow(color: .red.opacity(0.4), radius: 8, x: 0, y: 4)
+                            }
+                            Spacer()
+                        }
+                        .padding(.bottom, 24)
+                    }
+                    .transition(.move(edge: .bottom))
+                    .zIndex(101)
                 }
             }
         }
+        .alert("Delete Selected?", isPresented: $showDeleteAlert, actions: {
+            Button("Delete", role: .destructive) {
+                withAnimation {
+                    store.history.removeAll { selectedIDs.contains($0.id) }
+                    selectedIDs.removeAll()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }, message: {
+            Text("Are you sure you want to delete the selected roast(s)? This cannot be undone.")
+        })
     }
 }
 
-// MARK: - History Grid Card
+// MARK: - History Grid Card (Updated for selection)
 struct HistoryGridCard: View {
     let item: RoastItem
     let borderColor: Color
+    let isSelected: Bool
+    let onSelect: () -> Void
     
-    // Move the date calculation logic here
     private var daysSinceCreation: String {
         let daysAgo = Calendar.current.dateComponents([.day], from: item.date, to: Date()).day ?? 0
-        if daysAgo == 0 {
-            return "0"
-        } else {
-            return "-\(daysAgo)"
-        }
+        return daysAgo == 0 ? "0" : "-\(daysAgo)"
     }
     
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            if let data = item.imageJPEGData, let ui = UIImage(data: data) {
-                Image(uiImage: ui)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 120, height: 120)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(borderColor.opacity(0.8), lineWidth: 3)
-                    )
-                    .shadow(radius: 6)
-            } else {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.gray.opacity(0.2))
-                    .frame(width: 120, height: 120)
-                    .overlay(
-                        Image(systemName: "photo")
-                            .font(.largeTitle)
-                            .foregroundColor(.gray)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(borderColor.opacity(0.8), lineWidth: 3)
-                    )
-                    .shadow(radius: 6)
+            ZStack(alignment: .topLeading) {
+                if let data = item.imageJPEGData, let ui = UIImage(data: data) {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 120, height: 120)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(borderColor.opacity(0.8), lineWidth: 3)
+                        )
+                        //.grayscale(isSelected ? 1 : 0)
+                        .shadow(radius: 6)
+                } else {
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(Color.gray.opacity(0.2))
+                        .frame(width: 120, height: 120)
+                        .overlay(
+                            Image(systemName: "photo")
+                                .font(.largeTitle)
+                                .foregroundColor(.gray)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(borderColor.opacity(0.8), lineWidth: 3)
+                        )
+                        .shadow(radius: 6)
+                }
             }
             
-            // Now just use the computed property
-            Text(daysSinceCreation)
-                .font(.caption2.bold())
-                .foregroundColor(.white)
-                .padding(4)
-                .background(borderColor)
-                .clipShape(Circle())
-                .overlay(
-                    Circle()
-                        .stroke(Color.white.opacity(0.8), lineWidth: 1)
-                )
-                .offset(x: -3, y: 3)
-                .padding(8)
+            if isSelected {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color.black.opacity(0.25))
+                    .frame(width: 120, height: 120)
+            }
         }
         .frame(width: 120, height: 120)
         .contentShape(RoundedRectangle(cornerRadius: 16))
+        .overlay {
+            Button(action: onSelect) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundColor(isSelected ? .green : .white.opacity(0.8))
+            }
+            .offset(x: -44, y: -44)
+        }
+        .jiggle(active: isSelected, speed: 2.6) 
+
     }
 }
+
+
 
 // MARK: - Roast Grid Detail Overlay
 struct RoastGridDetailOverlay: View {
