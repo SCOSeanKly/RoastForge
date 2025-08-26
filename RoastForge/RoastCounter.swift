@@ -40,7 +40,7 @@ struct RoastTokenFlame: View {
 
             // Count overlay
             Text("\(currentTokens)")
-                .font(.system(size: 19, weight: .black, design: .rounded))
+                .font(.custom("NeueHaasDisplay-Bold", size: 19))
                 .foregroundColor(.white)
                 .shadow(color: .black.opacity(0.55), radius: 3, x: 0, y: 1)
                 .padding(.top, 1)

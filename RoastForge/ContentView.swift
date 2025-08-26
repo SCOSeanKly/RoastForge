@@ -10,6 +10,7 @@ import PhotosUI
 import Combine
 import StoreKit
 import UIKit
+import Vortex
 
 // MARK: - Root with Tabs
 struct RootView: View {
@@ -46,7 +47,8 @@ struct RootView: View {
 struct RoastItem: Identifiable, Codable, Hashable {
     let id: UUID
     let date: Date
-    let text: String
+    // Changed from a single text to multiple roast texts
+    let texts: [String]
     let intensity: RoastIntensity
     let style: RoastStyle
     let categories: [RoastCategory]
@@ -196,7 +198,7 @@ enum RoastTheme: String, CaseIterable, Codable, Hashable {
     }
 }
 
-// MARK: - Premium Manager with StoreKit
+// MARK: - Enhanced Premium Manager with Full Subscription Support
 @MainActor
 class PremiumManager: NSObject, ObservableObject {
     static let shared = PremiumManager()
@@ -207,6 +209,8 @@ class PremiumManager: NSObject, ObservableObject {
     @Published var credits: Int = 0
     @Published var freeCreditsRemaining: Int = 3
     @Published var hasPremiumThemes: Bool = false
+    @Published var hasActiveSubscription: Bool = false // New property
+    @Published var subscriptionExpiryDate: Date? = nil // New property
     @Published var isLoading = false
     
     private let productIDs: Set<String> = [
@@ -214,7 +218,9 @@ class PremiumManager: NSObject, ObservableObject {
         "roastforge.credits.30",
         "roastforge.credits.60",
         "roastforge.themes.premium",
-        "roastforge.subscription.monthly"
+        "roastforge.subscription.weekly",
+        "roastforge.subscription.monthly",
+        "roastforge.subscription.yearly",
     ]
     
     override init() {
@@ -223,6 +229,7 @@ class PremiumManager: NSObject, ObservableObject {
         Task {
             await requestProducts()
             await updateCustomerProductStatus()
+            await checkSubscriptionStatus() // Check subscription on init
         }
         // Start listening for transaction updates at app launch
         Task.detached { [weak self] in
@@ -286,8 +293,15 @@ class PremiumManager: NSObject, ObservableObject {
         switch productID {
         case "roastforge.themes.premium":
             hasPremiumThemes = purchased
+        case "roastforge.subscription.weekly":
+            hasPremiumThemes = purchased
+            hasActiveSubscription = purchased
         case "roastforge.subscription.monthly":
             hasPremiumThemes = purchased
+            hasActiveSubscription = purchased
+        case "roastforge.subscription.yearly":
+            hasPremiumThemes = purchased
+            hasActiveSubscription = purchased
         case "roastforge.credits.10":
             if purchased { addCredits(10) }
         case "roastforge.credits.30":
@@ -313,6 +327,13 @@ class PremiumManager: NSObject, ObservableObject {
             updatePurchaseStatus(for: transaction.productID, purchased: true)
             await transaction.finish()
             
+            // If it's any subscription, refresh the subscription status
+            if transaction.productID == "roastforge.subscription.weekly" ||
+                transaction.productID == "roastforge.subscription.monthly" ||
+                transaction.productID == "roastforge.subscription.yearly" {
+                await checkSubscriptionStatus()
+            }
+            
         case .userCancelled, .pending:
             break
         default:
@@ -321,14 +342,19 @@ class PremiumManager: NSObject, ObservableObject {
     }
     
     func canUseTheme(_ theme: RoastTheme) -> Bool {
-        return !theme.isPremium || hasPremiumThemes || purchasedProducts.contains("roastforge.subscription.monthly")
+        return !theme.isPremium || hasPremiumThemes || hasActiveSubscription
     }
     
     func canGenerate() -> Bool {
-        return freeCreditsRemaining > 0 || credits > 0 || purchasedProducts.contains("roastforge.subscription.monthly")
+        return freeCreditsRemaining > 0 || credits > 0 || hasActiveSubscription
     }
     
     func useCredit() {
+        // If user has active subscription, don't consume credits
+        if hasActiveSubscription {
+            return
+        }
+        
         if freeCreditsRemaining > 0 {
             freeCreditsRemaining -= 1
         } else if credits > 0 {
@@ -357,7 +383,11 @@ class PremiumManager: NSObject, ObservableObject {
         UserDefaults.standard.set(credits, forKey: "credits")
         UserDefaults.standard.set(freeCreditsRemaining, forKey: "freeCredits")
         UserDefaults.standard.set(hasPremiumThemes, forKey: "hasPremiumThemes")
+        UserDefaults.standard.set(hasActiveSubscription, forKey: "hasActiveSubscription")
         UserDefaults.standard.set(Array(purchasedProducts), forKey: "purchasedProducts")
+        if let expiryDate = subscriptionExpiryDate {
+            UserDefaults.standard.set(expiryDate, forKey: "subscriptionExpiryDate")
+        }
     }
     
     private func loadUserData() {
@@ -365,23 +395,58 @@ class PremiumManager: NSObject, ObservableObject {
         freeCreditsRemaining = UserDefaults.standard.integer(forKey: "freeCredits")
         if freeCreditsRemaining == 0 { freeCreditsRemaining = 3 }
         hasPremiumThemes = UserDefaults.standard.bool(forKey: "hasPremiumThemes")
+        hasActiveSubscription = UserDefaults.standard.bool(forKey: "hasActiveSubscription")
+        subscriptionExpiryDate = UserDefaults.standard.object(forKey: "subscriptionExpiryDate") as? Date
         let purchasedArray = UserDefaults.standard.array(forKey: "purchasedProducts") as? [String] ?? []
         purchasedProducts = Set(purchasedArray)
         
         refreshFreeCredits()
     }
     
-    // Add receipt validation for security
-    func validateReceipt() async {
-        guard let receiptURL = Bundle.main.appStoreReceiptURL,
-              FileManager.default.fileExists(atPath: receiptURL.path) else {
-            print("No receipt found")
-            return
+    // Enhanced subscription status checking for weekly, monthly, yearly
+    func checkSubscriptionStatus() async {
+        var foundActiveSubscription = false
+        var latestExpiryDate: Date? = nil
+        
+        for await result in Transaction.currentEntitlements {
+            do {
+                let transaction = try Self.checkVerified(result)
+                if transaction.productID == "roastforge.subscription.weekly" ||
+                   transaction.productID == "roastforge.subscription.monthly" ||
+                   transaction.productID == "roastforge.subscription.yearly" {
+                    // Check if subscription is active
+                    if let expirationDate = transaction.expirationDate {
+                        if expirationDate > Date() {
+                            foundActiveSubscription = true
+                            if let currentLatest = latestExpiryDate {
+                                if expirationDate > currentLatest {
+                                    latestExpiryDate = expirationDate
+                                }
+                            } else {
+                                latestExpiryDate = expirationDate
+                            }
+                        }
+                    } else {
+                        // No expiration date means it's active (shouldn't happen for subscriptions)
+                        foundActiveSubscription = true
+                    }
+                }
+            } catch {
+                print("Failed to verify subscription: \(error)")
+            }
         }
         
-        // In production, validate receipt with your server
-        // This prevents piracy and ensures legitimate purchases
-        await updateCustomerProductStatus()
+        await MainActor.run {
+            hasActiveSubscription = foundActiveSubscription
+            subscriptionExpiryDate = latestExpiryDate
+            
+            // If subscription is active, user gets premium themes
+            if hasActiveSubscription {
+                hasPremiumThemes = true
+            }
+            
+            saveUserData()
+        }
     }
     
     // Restore purchases functionality
@@ -392,28 +457,29 @@ class PremiumManager: NSObject, ObservableObject {
         do {
             try await AppStore.sync()
             await updateCustomerProductStatus()
+            await checkSubscriptionStatus()
         } catch {
             print("Failed to restore purchases: \(error)")
         }
     }
     
-    // Check subscription status
-    func checkSubscriptionStatus() async {
-        for await result in Transaction.currentEntitlements {
-            do {
-                let transaction = try Self.checkVerified(result)
-                if transaction.productID == "roastforge.subscription.monthly" {
-                    // Check if subscription is active
-                    if let expirationDate = transaction.expirationDate,
-                       expirationDate > Date() {
-                        await MainActor.run {
-                            self.hasPremiumThemes = true
-                        }
-                    }
-                }
-            } catch {
-                print("Failed to verify subscription: \(error)")
+    // Check if user has unlimited roasts
+    var hasUnlimitedRoasts: Bool {
+        return hasActiveSubscription
+    }
+    
+    // Get subscription status text
+    var subscriptionStatusText: String {
+        if hasActiveSubscription {
+            if let expiryDate = subscriptionExpiryDate {
+                let formatter = DateFormatter()
+                formatter.dateStyle = .medium
+                return "Active until \(formatter.string(from: expiryDate))"
+            } else {
+                return "Active"
             }
+        } else {
+            return "Not subscribed"
         }
     }
 }
@@ -458,9 +524,12 @@ final class RoastStore: ObservableObject {
     }
 
     private func persist() {
-        do { let data = try JSONEncoder().encode(history)
+        do {
+            let data = try JSONEncoder().encode(history)
             UserDefaults.standard.set(data, forKey: historyKey)
-        } catch { print("Persist error: \(error)") }
+        } catch {
+            print("Persist error: \(error)")
+        }
     }
 
     private func load() {
@@ -495,27 +564,128 @@ struct CreateRoastScreen: View {
     @State private var showCreditsAlert = false
     @State private var navigateToStore = false
     @State private var showResultOverlay = false
+    
+    // New state to show overlay when no image is selected
+    @State private var showNoImageOverlay = false
 
     @State private var copySuccessIndex: Int? = nil
+    
+    // New state for random roasting phrases during loading
+    @State private var currentSummonPhrase: String = RoastSummonPhrases.random()
 
     var body: some View {
-        NavigationView {
+     
             ZStack {
+                
                 AnimatedFireBackground()
-                ScrollView {
+                
+              
+                ScrollView (showsIndicators: false) {
                     VStack(spacing: 18) {
                         header
                         creditsDisplay
                         imagePicker
                         themeSelection
                         intensityRow
-                        settings
                         actionButton
                     }
                     .padding(16)
                 }
+                
+                // Overlay displayed when user tries to roast without an image
+                if showNoImageOverlay {
+                    Color.black.opacity(0.85)
+                        .ignoresSafeArea()
+                        .transition(.move(edge: .bottom))
+                        .zIndex(110)
+                    
+                    VStack(spacing: 24) {
+                        Image(systemName: "flame.fill")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 120, height: 120)
+                            .foregroundStyle(
+                                LinearGradient(colors: [.orange, .red], startPoint: .top, endPoint: .bottom)
+                            )
+                            .shadow(color: .orange.opacity(0.9), radius: 20)
+                        
+                        Text("Hey, where’s the pic? 🔥")
+                            .font(.title.bold())
+                            .foregroundColor(.orange)
+                            .shadow(color: .orange.opacity(0.9), radius: 10)
+                        
+                        Text("Add a friend’s photo to get the roast started!")
+                            .font(.headline)
+                            .foregroundColor(.white.opacity(0.85))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        
+                        HStack(spacing: 24) {
+                            Button {
+                                showPicker = true
+                                showNoImageOverlay = false
+                            } label: {
+                                VStack {
+                                    Image(systemName: "photo")
+                                        .font(.largeTitle)
+                                    Text("Gallery")
+                                        .font(.headline)
+                                }
+                                .foregroundColor(.orange)
+                                .padding()
+                                .background(Color.white.opacity(0.1))
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                                .shadow(color: .orange.opacity(0.7), radius: 10, x: 0, y: 6)
+                            }
+                            .buttonStyle(.plain)
+                            
+                            Button {
+                                showCamera = true
+                                showNoImageOverlay = false
+                            } label: {
+                                VStack {
+                                    Image(systemName: "camera")
+                                        .font(.largeTitle)
+                                    Text("Camera")
+                                        .font(.headline)
+                                }
+                                .foregroundColor(.red)
+                                .padding()
+                                .background(Color.white.opacity(0.1))
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                                .shadow(color: .red.opacity(0.7), radius: 10, x: 0, y: 6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        
+                        Button("Dismiss") {
+                            withAnimation {
+                                showNoImageOverlay = false
+                            }
+                        }
+                        .font(.headline.bold())
+                        .padding(.top, 24)
+                        .foregroundColor(.white.opacity(0.7))
+                    }
+                    .padding(32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 28)
+                            .fill(Color.black.opacity(0.85))
+                            .shadow(color: .orange.opacity(0.8), radius: 24)
+                    )
+                    .padding(24)
+                    .zIndex(111)
+                    .onTapGesture {
+                        // Dismiss overlay on tapping outside buttons after a short delay
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            withAnimation {
+                                showNoImageOverlay = false
+                            }
+                        }
+                    }
+                }
             }
-            .navigationBarHidden(true)
+          
             .overlay(
                 Group {
                     if loading {
@@ -530,7 +700,7 @@ struct CreateRoastScreen: View {
                                 ProgressView()
                                     .progressViewStyle(CircularProgressViewStyle(tint: .orange))
                                     .scaleEffect(1.8)
-                                Text("Summoning devastating burns...")
+                                Text(currentSummonPhrase)
                                     .font(.headline)
                                     .foregroundColor(.white.opacity(0.85))
                                     .transition(.move(edge: .bottom))
@@ -544,9 +714,21 @@ struct CreateRoastScreen: View {
                     }
                 }
             )
+        
+        .sheet(isPresented: $showPicker) {
+            PhotoPicker(image: $selectedUIImage)
+                .onDisappear {
+                    // Close no-image overlay when picker dismissed (in case user picked or cancelled)
+                    showNoImageOverlay = false
+                }
         }
-        .sheet(isPresented: $showPicker) { PhotoPicker(image: $selectedUIImage) }
-        .sheet(isPresented: $showCamera) { CameraPicker(image: $selectedUIImage) }
+        .sheet(isPresented: $showCamera) {
+            CameraPicker(image: $selectedUIImage)
+                .onDisappear {
+                    // Close no-image overlay when picker dismissed
+                    showNoImageOverlay = false
+                }
+        }
         .sheet(isPresented: $navigateToStore) {
             StoreScreen().environmentObject(premiumManager)
         }
@@ -563,8 +745,7 @@ struct CreateRoastScreen: View {
                     showResultOverlay = false
                     outputs = []
                     copySuccessIndex = nil
-                },
-                onSave: { index in saveToHistory(index: index) }
+                }
             )
             .environmentObject(store)
             .environmentObject(premiumManager)
@@ -595,54 +776,99 @@ struct CreateRoastScreen: View {
 
     var header: some View {
         VStack(spacing: 6) {
-            Text("Create Roast")
-                .font(.system(size: 34, weight: .black, design: .rounded))
-                .foregroundStyle(LinearGradient(colors: [.orange, .red], startPoint: .top, endPoint: .bottom))
-            Text("Upload a photo, pick the burn level, and let the flames begin.")
-                .font(.subheadline).foregroundColor(.white.opacity(0.7))
+            HStack {
+                Text("Create Roast")
+                    .font(.custom("NeueHaasDisplay-Bold", size: 34))
+                    .foregroundStyle(LinearGradient(colors: [.orange, .red], startPoint: .top, endPoint: .bottom))
+                Spacer()
+            }
+            HStack {
+                Text("Upload a photo, pick the burn level, and let the flames begin!")
+                    .font(.subheadline).foregroundColor(.white.opacity(0.7))
+                Spacer()
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
     
+    // MARK: - Enhanced Credits Display Component
     var creditsDisplay: some View {
-        HStack(spacing: 18) {
-            // Free credits flame (daily quota)
-            if premiumManager.freeCreditsRemaining >= 0 {
-                VStack(spacing: 2) {
-                    RoastTokenFlame(
-                        currentTokens: premiumManager.freeCreditsRemaining,
-                        maxTokens: PremiumManager.maxFreeCreditsPerDay
-                    )
-                    Text("Free")
-                        .font(.caption2).foregroundColor(.green)
+        VStack(spacing: 12) {
+            // Subscription status at the top if active
+            if premiumManager.hasActiveSubscription {
+                HStack {
+                    Image(systemName: "crown.fill")
+                        .foregroundColor(.gold)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("RoastForge Pro")
+                            .font(.caption.bold())
+                            .foregroundColor(.gold)
+                        Text("Unlimited roasts!")
+                            .font(.caption2)
+                            .foregroundColor(.gold.opacity(0.8))
+                    }
+                    Spacer()
+                    Image(systemName: "infinity")
+                        .foregroundColor(.gold)
+                        .font(.title3)
                 }
-            }
-            // Paid credits flame (purchased)
-            if premiumManager.credits > 0 {
-                VStack(spacing: 2) {
-                    // For maxTokens, use 60 as a reasonable visual scale (update if your max purchase is different)
-                    RoastTokenFlame(
-                        currentTokens: premiumManager.credits,
-                        maxTokens: 60
+                .padding(12)
+                .background(
+                    LinearGradient(
+                        colors: [.gold.opacity(0.2), .yellow.opacity(0.1)],
+                        startPoint: .leading,
+                        endPoint: .trailing
                     )
-                    Text("Paid")
-                        .font(.caption2).foregroundColor(.orange)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.gold.opacity(0.3), lineWidth: 1)
+                )
+            } else {
+                // Regular credits display for non-subscribers
+                HStack(spacing: 18) {
+                    // Free credits flame (daily quota)
+                    if premiumManager.freeCreditsRemaining >= 0 {
+                        VStack(spacing: 2) {
+                            RoastTokenFlame(
+                                currentTokens: premiumManager.freeCreditsRemaining,
+                                maxTokens: PremiumManager.maxFreeCreditsPerDay
+                            )
+                            Text("Free")
+                                .font(.caption2).foregroundColor(.green)
+                        }
+                    }
+                    // Paid credits flame (purchased)
+                    if premiumManager.credits > 0 {
+                        VStack(spacing: 2) {
+                            RoastTokenFlame(
+                                currentTokens: premiumManager.credits,
+                                maxTokens: 60
+                            )
+                            Text("Paid")
+                                .font(.caption2).foregroundColor(.orange)
+                        }
+                    }
+                    Spacer()
+                  
+                        Text("Get Pro")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.gold.gradient)
+                            .clipShape(Capsule())
+                            .onTapGesture {
+                                navigateToStore = true
+                            }
+                    
+                    .buttonStyle(.plain)
                 }
+                .padding(12)
+                .background(.white.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
             }
-            Spacer()
-            NavigationLink(destination: StoreScreen().environmentObject(premiumManager)) {
-                Text("Get More")
-                    .font(.caption.bold())
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.orange.gradient)
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
         }
-        .padding(12)
-        .background(.white.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     var imagePicker: some View {
@@ -684,11 +910,17 @@ struct CreateRoastScreen: View {
                             Text("Use gallery or camera")
                                 .font(.caption).foregroundColor(.white.opacity(0.6))
                             HStack {
-                                Button { showPicker = true } label: {
+                                Button {
+                                    showPicker = true
+                                    showNoImageOverlay = false
+                                } label: {
                                     Label("Gallery", systemImage: "photo")
                                 }
                                 .buttonStyle(FlameButtonStyle(tint: .orange))
-                                Button { showCamera = true } label: {
+                                Button {
+                                    showCamera = true
+                                    showNoImageOverlay = false
+                                } label: {
                                     Label("Camera", systemImage: "camera")
                                 }
                                 .buttonStyle(FlameButtonStyle(tint: .red))
@@ -697,9 +929,9 @@ struct CreateRoastScreen: View {
                         }
                     )
             }
-            TextField("Optional hint (e.g. loves Fortnite, tiny car)", text: $friendHint)
-                .textFieldStyle(.roundedBorder)
-                .font(.callout)
+//            TextField("Optional hint (e.g. loves Fortnite, tiny car)", text: $friendHint)
+//                .textFieldStyle(.roundedBorder)
+//                .font(.callout)
         }
     }
     
@@ -788,10 +1020,20 @@ struct CreateRoastScreen: View {
     }
 
     var actionButton: some View {
-        Button(action: generateRoast) {
+        Button(action: {
+            // If no image selected, show overlay instead of generating
+            if selectedUIImage == nil {
+                withAnimation {
+                    showNoImageOverlay = true
+                }
+            } else {
+                currentSummonPhrase = RoastSummonPhrases.random()
+                generateRoast()
+            }
+        }) {
             HStack {
                 Image(systemName: "flame.fill")
-                Text("ROAST ME TO OBLIVION!").bold()
+                Text(actionButtonTitle).bold()
                 Image(systemName: "flame.fill")
             }
             .font(.headline)
@@ -805,8 +1047,33 @@ struct CreateRoastScreen: View {
             .padding(.bottom, 40)
         }
         .buttonStyle(.plain)
-        .disabled(!premiumManager.canGenerate())
+        // Disable button visually if no image selected
+        .disabled(selectedUIImage == nil)
     }
+    
+    // MARK: - Helper computed property for action button title
+    /// Returns a quirky and context-aware button title based on the current roast intensity and theme selection
+    private var actionButtonTitle: String {
+        // If intensity is extreme, return the max phrase
+        if intensity == .extreme {
+            return "Total Roast!"
+        }
+        
+        // Base phrases by intensity level
+        let basePhrase: String
+        switch intensity {
+        case .medium:
+            basePhrase = "Heat Me Up"
+        case .high:
+            basePhrase = "Show Me That Heat"
+        case .extreme:
+            basePhrase = "Roast Me To Oblivion!"
+        }
+        
+        // Combined short text
+        return "\(basePhrase)"
+    }
+
 
     // MARK: Actions
     private func selectTheme(_ theme: RoastTheme) {
@@ -850,11 +1117,23 @@ struct CreateRoastScreen: View {
                     }
                 }
                 
+                let newItem = RoastItem(
+                    id: UUID(),
+                    date: Date(),
+                    texts: generatedRoasts,
+                    intensity: intensity,
+                    style: style,
+                    categories: Array(categories),
+                    theme: selectedTheme,
+                    imageJPEGData: selectedUIImage?.jpegData(compressionQuality: 0.85)
+                )
+                
                 await MainActor.run {
                     withAnimation {
                         outputs = generatedRoasts
                         loading = false
                         showResultOverlay = true
+                        store.add(newItem)
                     }
                 }
             } catch {
@@ -864,12 +1143,6 @@ struct CreateRoastScreen: View {
                 }
             }
         }
-    }
-
-    func saveToHistory(index: Int) {
-        guard outputs.indices.contains(index) else { return }
-        let item = RoastItem(id: UUID(), date: Date(), text: outputs[index], intensity: intensity, style: style, categories: Array(categories), theme: selectedTheme, imageJPEGData: selectedUIImage?.jpegData(compressionQuality: 0.85))
-        store.add(item)
     }
 }
 
@@ -889,7 +1162,6 @@ struct RoastResultOverlayMulti: View {
     let hint: String
     
     let onClose: () -> Void
-    let onSave: (Int) -> Void
     
     @State private var copySuccessIndex: Int? = nil
     
@@ -982,14 +1254,6 @@ struct RoastResultOverlayMulti: View {
                 }
                 .buttonStyle(PlainButtonStyle())
                 
-                Button(action: {
-                    onSave(index)
-                }) {
-                    Label("Save", systemImage: "tray.and.arrow.down")
-                        .foregroundColor(.red)
-                }
-                .buttonStyle(PlainButtonStyle())
-                
                 Spacer()
             }
             .font(.caption)
@@ -1002,75 +1266,6 @@ struct RoastResultOverlayMulti: View {
 }
 
 
-
-// MARK: - Roast Result Overlay (Deprecated, kept for reference)
-/*
-struct RoastResultOverlay: View {
-    @EnvironmentObject var store: RoastStore
-    @EnvironmentObject var premiumManager: PremiumManager
-    
-    let image: UIImage?
-    let text: String
-    let intensity: RoastIntensity
-    let style: RoastStyle
-    let categories: [RoastCategory]
-    let theme: RoastTheme
-    
-    let onClose: () -> Void
-    let onSave: () -> Void
-    let onShare: () -> Void
-    let onRoulette: () -> Void
-    
-    var body: some View {
-        NavigationView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("🔥 Your Roast")
-                    .font(.title3.bold())
-                    .padding(.top, 8)
-                
-                MemeCard(image: image, text: text)
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
-                    .shadow(radius: 8)
-                
-                HStack {
-                    Button { onShare() } label: {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(FlameButtonStyle(tint: .orange))
-                    
-                    Button { onSave() } label: {
-                        Label("Save", systemImage: "tray.and.arrow.down")
-                    }
-                    .buttonStyle(FlameButtonStyle(tint: .red))
-                    
-                    Button { onRoulette() } label: {
-                        Label("Roulette", systemImage: "shuffle")
-                    }
-                    .buttonStyle(FlameButtonStyle(tint: .pink))
-                    
-                    Spacer()
-                }
-                .padding(.top, 6)
-                
-                Spacer()
-            }
-            .padding(16)
-            .background(
-                LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.95)], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea()
-            )
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Close") {
-                        onClose()
-                    }
-                }
-            }
-            .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-}
-*/
 
 // MARK: - Theme Card Component
 struct ThemeCard: View {
@@ -1134,7 +1329,7 @@ struct ThemeCard: View {
     }
 }
 
-// MARK: - Store Screen with Complete Purchase Functionality
+// MARK: - Debug Store Screen to Show Purchase Options (Updated)
 struct StoreScreen: View {
     @EnvironmentObject var premiumManager: PremiumManager
     @State private var showingPurchaseAlert = false
@@ -1147,18 +1342,20 @@ struct StoreScreen: View {
                 VStack(spacing: 20) {
                     header
                     
+                    // Debug info to see what's happening
+               //     debugSection
+                    
                     if premiumManager.products.isEmpty {
                         loadingView
                     } else {
                         creditsSection
                         themesSection
-                        subscriptionSection
                         restorePurchasesButton
                     }
                 }
                 .padding(16)
             }
-            .navigationTitle("🔥 RoastForge Store")
+            .navigationTitle("🔥 Roast Forge Store")
             .navigationBarTitleDisplayMode(.large)
             .onAppear {
                 Task {
@@ -1176,23 +1373,42 @@ struct StoreScreen: View {
                 Text(error)
             }
         }
-        .overlay {
-            if isLoading {
-                Color.black.opacity(0.3)
-                    .ignoresSafeArea()
-                ProgressView("Processing...")
-                    .padding()
-                    .background(.regularMaterial)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+    
+    // Debug section to see what's loaded
+    var debugSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Debug Info")
+                .font(.headline)
+                .foregroundColor(.yellow)
+            
+            Text("Products loaded: \(premiumManager.products.count)")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            
+            Text("Subscription products: \(subscriptionProducts.map { $0.id }.joined(separator: ", "))")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            
+            Text("Has active subscription: \(premiumManager.hasActiveSubscription)")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                
+            ForEach(premiumManager.products, id: \.id) { product in
+                Text("Product: \(product.id) - \(product.displayPrice)")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
             }
         }
+        .padding()
+        .background(.yellow.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
     
     var header: some View {
         VStack(spacing: 12) {
-            Image(systemName: "flame.circle.fill")
-                .font(.system(size: 60))
-                .foregroundStyle(LinearGradient(colors: [.orange, .red], startPoint: .top, endPoint: .bottom))
+            AnimatedFlameView()
+               .frame(height: 100)
             
             Text("Fuel Your Roasting Fire!")
                 .font(.title2.bold())
@@ -1203,7 +1419,6 @@ struct StoreScreen: View {
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
             
-            // Current user status
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Free Credits: \(premiumManager.freeCreditsRemaining)")
@@ -1239,12 +1454,13 @@ struct StoreScreen: View {
         .frame(minHeight: 200)
     }
     
+    // UPDATED creditsSection to include subscriptions and credits together in the grid
     var creditsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Image(systemName: "bolt.circle.fill")
                     .foregroundColor(.yellow)
-                Text("Credits")
+                Text("Credits & Pro")
                     .font(.title2.bold())
                 Spacer()
             }
@@ -1253,13 +1469,33 @@ struct StoreScreen: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
             
+            // Combine credit products and subscription products (only weekly and yearly)
+            let availableProducts = creditProducts + subscriptionProductsFiltered
+            
             LazyVGrid(columns: [
                 GridItem(.flexible()),
                 GridItem(.flexible())
             ], spacing: 12) {
-                ForEach(creditProducts, id: \.id) { product in
-                    CreditProductCard(product: product) {
-                        purchaseProduct(product)
+                ForEach(availableProducts, id: \.id) { product in
+                    if subscriptionProductIDs.contains(product.id) {
+                        // Subscription product card with flip animation and extra UI
+                        CreditProductCard(
+                            product: product,
+                            isSubscription: true,
+                            isBestValue: product.id == "roastforge.subscription.yearly"
+                        ) {
+                            purchaseProduct(product)
+                        }
+                    } else {
+                        // Regular credit product card
+                        CreditProductCard(
+                            product: product,
+                            isSubscription: false,
+                            isBestValue: false,
+                            onPurchase: {
+                                purchaseProduct(product)
+                            }
+                        )
                     }
                 }
             }
@@ -1332,80 +1568,13 @@ struct StoreScreen: View {
         .clipShape(RoundedRectangle(cornerRadius: 20))
     }
     
-    var subscriptionSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Image(systemName: "crown.fill")
-                    .foregroundColor(.gold)
-                Text("RoastForge Pro")
-                    .font(.title2.bold())
-                Spacer()
-                
-                Text("BEST VALUE")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        LinearGradient(colors: [.gold, .yellow], startPoint: .leading, endPoint: .trailing)
-                    )
-                    .clipShape(Capsule())
-            }
-            
-            VStack(alignment: .leading, spacing: 8) {
-                FeatureRow(icon: "infinity", text: "Unlimited roasts")
-                FeatureRow(icon: "paintpalette.fill", text: "All premium themes")
-                FeatureRow(icon: "wand.and.stars", text: "Exclusive features")
-                FeatureRow(icon: "rectangle.and.arrow.up.right.and.arrow.down.left", text: "No watermarks")
-                FeatureRow(icon: "sparkles", text: "Priority support")
-            }
-            
-            if let subscriptionProduct = subscriptionProduct {
-                Button(action: { purchaseProduct(subscriptionProduct) }) {
-                    HStack {
-                        Image(systemName: "crown.fill")
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Subscribe to Pro")
-                                .font(.headline.bold())
-                            Text("Cancel anytime")
-                                .font(.caption2)
-                                .opacity(0.8)
-                        }
-                        Spacer()
-                        Text("\(subscriptionProduct.displayPrice)/month")
-                            .font(.headline.bold())
-                    }
-                    .foregroundColor(.white)
-                    .padding()
-                    .background(
-                        LinearGradient(
-                            colors: [.gold, .orange],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .shadow(color: .gold.opacity(0.3), radius: 12, x: 0, y: 6)
-                }
-                .buttonStyle(.plain)
-                .disabled(isLoading)
-            }
-            
-            Text("Subscription auto-renews. Cancel anytime in Settings.")
-                .font(.caption2)
-                .foregroundColor(.secondary)
-        }
-        .padding()
-        .background(.white.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-    }
-    
     var restorePurchasesButton: some View {
         VStack(spacing: 8) {
             Button("Restore Purchases") {
                 restorePurchases()
             }
             .font(.subheadline)
-            .foregroundColor(.secondary)
+            .foregroundColor(.accentColor)
             .disabled(isLoading)
             
             Text("Already purchased? Restore your purchases here.")
@@ -1428,9 +1597,21 @@ struct StoreScreen: View {
         premiumManager.products.first { $0.id == "roastforge.themes.premium" }
     }
     
-    var subscriptionProduct: Product? {
-        premiumManager.products.first { $0.id == "roastforge.subscription.monthly" }
+    // Only weekly and yearly subscriptions shown in grid with credit products
+    var subscriptionProductsFiltered: [Product] {
+        premiumManager.products.filter { subscriptionProductIDs.contains($0.id) }
+            .sorted { $0.id < $1.id }
     }
+    
+    var subscriptionProducts: [Product] {
+        premiumManager.products.filter { $0.id == "roastforge.subscription.weekly" || $0.id == "roastforge.subscription.monthly" || $0.id == "roastforge.subscription.yearly" }
+    }
+    
+    let subscriptionProductIDs: Set<String> = [
+        "roastforge.subscription.weekly",
+        "roastforge.subscription.yearly"
+        // monthly is currently excluded from UI purchase options as per instructions
+    ]
     
     // MARK: - Helper Methods
     
@@ -1446,31 +1627,11 @@ struct StoreScreen: View {
         
         Task {
             do {
-                // Track purchase attempt
-                await MainActor.run {
-                    AnalyticsManager.shared.trackPurchaseAttempt(productId: product.id)
-                }
-                
-                // Make the purchase
                 try await premiumManager.purchase(product)
-                
-                // Track successful purchase
                 await MainActor.run {
-                    AnalyticsManager.shared.trackPurchaseSuccess(
-                        productId: product.id,
-                        price: product.displayPrice
-                    )
                     isLoading = false
                 }
-                
-                // Show success feedback
                 showPurchaseSuccess(for: product)
-                
-            } catch StoreError.failedVerification {
-                await MainActor.run {
-                    purchaseError = "Purchase verification failed. Please try again."
-                    isLoading = false
-                }
             } catch {
                 await MainActor.run {
                     purchaseError = "Purchase failed: \(error.localizedDescription)"
@@ -1482,7 +1643,6 @@ struct StoreScreen: View {
     
     private func restorePurchases() {
         isLoading = true
-        
         Task {
             await premiumManager.restorePurchases()
             await MainActor.run {
@@ -1492,105 +1652,439 @@ struct StoreScreen: View {
     }
     
     private func showPurchaseSuccess(for product: Product) {
-        // You could show a success alert or toast here
         let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
         impactFeedback.impactOccurred()
     }
 }
 
-// MARK: - Credit Product Card Component
+
+
+// MARK: - Credit Product Card Component (Updated to support subscriptions with flip animation)
 struct CreditProductCard: View {
+    @EnvironmentObject var premiumManager: PremiumManager
     let product: Product
+    let isSubscription: Bool
+    let isBestValue: Bool
     let onPurchase: () -> Void
+    
+    @State private var isFlipped = false
+    @State private var animate3d = false
     
     private var creditsCount: Int {
         let components = product.id.components(separatedBy: ".")
         return Int(components.last ?? "0") ?? 0
     }
     
+    // Price per credit for consumables
     private var valueText: String {
+        guard !isSubscription else { return subscriptionDurationText }
         let pricePerCredit = (product.price as NSDecimalNumber).doubleValue / Double(creditsCount)
         return String(format: "$%.2f per roast", pricePerCredit)
     }
     
-    private var isPopular: Bool {
-        creditsCount == 30
+    // Subscription duration text for subscription cards
+    private var subscriptionDurationText: String {
+        switch product.id {
+        case "roastforge.subscription.weekly": return "Weekly"
+        case "roastforge.subscription.yearly": return "Yearly"
+        default: return ""
+        }
     }
     
     var body: some View {
-        Button(action: onPurchase) {
-            VStack(spacing: 12) {
-                // Popular badge
-                if isPopular {
-                    Text("MOST POPULAR")
-                        .font(.caption2.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(
-                            LinearGradient(colors: [.green, .green.opacity(0.8)], startPoint: .leading, endPoint: .trailing)
-                        )
-                        .clipShape(Capsule())
+        ZStack {
+            // Front of card
+            frontCard
+                .opacity(isFlipped ? 0.0 : 1.0)
+            
+            // Back of card for subscriptions only
+            if isSubscription {
+                backCard
+                    .opacity(isFlipped ? 1.0 : 0.0)
+            }
+        }
+        .modifier(FlipEffect(flipped: $isFlipped, angle: animate3d ? 180 : 0, axis: (x: 0, y: 1)))
+        .onTapGesture {
+            if isSubscription {
+                if isFlipped {
+                    // Flip back to front
+                    withAnimation(.easeInOut(duration: 0.8)) {
+                        animate3d = false
+                    }
+                } else {
+                    // Flip front to back
+                    withAnimation(.easeInOut(duration: 0.8)) {
+                        animate3d = true
+                    }
+                }
+            } else {
+                // For credit cards, just purchase on tap
+                onPurchase()
+            }
+        }
+        .disabled(isSubscription && premiumManager.hasActiveSubscription && !isFlipped)
+        .opacity(isSubscription && premiumManager.hasActiveSubscription && !isFlipped ? 0.8 : 1.0)
+        .environmentObject(premiumManager)
+        .animation(.easeInOut, value: isFlipped)
+        .onChange(of: isFlipped) { _, newValue in
+            if newValue {
+                // Auto-flip back after 5 seconds
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                    withAnimation(.easeInOut(duration: 0.8)) {
+                        animate3d = false
+                    }
+                }
+            }
+        }
+    }
+    
+    private var frontCard: some View {
+        VStack(spacing: 8) {
+            // Badge and info area
+            HStack {
+                if isSubscription {
+                    if isBestValue {
+                        Text("AMAZING VALUE")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(
+                                LinearGradient(colors: [.green, .green.opacity(0.8)], startPoint: .leading, endPoint: .trailing)
+                            )
+                            .clipShape(Capsule())
+                    } else {
+                        Text(subscriptionDurationText.uppercased())
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(
+                                LinearGradient(colors: [.gold, .orange], startPoint: .leading, endPoint: .trailing)
+                            )
+                            .clipShape(Capsule())
+                    }
+                } else {
+                    if creditsCount == 30 {
+                        Text("MOST POPULAR")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(
+                                LinearGradient(colors: [.green, .green.opacity(0.8)], startPoint: .leading, endPoint: .trailing)
+                            )
+                            .clipShape(Capsule())
+                    } else {
+                        // Invisible spacer to maintain consistent height
+                        Text("PLACEHOLDER")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .opacity(0)
+                    }
                 }
                 
-                VStack(spacing: 4) {
+                Spacer()
+                
+                if isSubscription {
+                    Button(action: {
+                        if isFlipped {
+                            withAnimation(.easeInOut(duration: 0.8)) {
+                                animate3d = false
+                            }
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.8)) {
+                                animate3d = true
+                            }
+                        }
+                    }) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(.gold)
+                            .background(Circle().fill(.white.opacity(0.2)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(height: 20) // Fixed height for badge area
+            
+            VStack(spacing: 4) {
+                if isSubscription {
+                    // Crown image for yearly subscription
+                    if product.id == "roastforge.subscription.yearly" {
+                        Image(systemName: "crown.fill")
+                            .font(.system(size: 32, weight: .bold))
+                            .foregroundStyle(
+                                LinearGradient(colors: [.green, .green.opacity(0.9)], startPoint: .top, endPoint: .bottom)
+                            )
+                    } else {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 32, weight: .bold))
+                            .foregroundStyle(
+                                LinearGradient(colors: [.gold, .orange], startPoint: .top, endPoint: .bottom)
+                            )
+                    }
+                    
+                    Text(product.id == "roastforge.subscription.yearly" ? "Yearly Subscription" : "Weekly Subscription")
+                        .font(.subheadline.bold())
+                } else {
                     Text("\(creditsCount)")
-                        .font(.system(size: 36, weight: .black, design: .rounded))
+                        .font(.system(size: 32, weight: .black))
                         .foregroundStyle(
                             LinearGradient(colors: [.orange, .red], startPoint: .top, endPoint: .bottom)
                         )
                     
                     Text("Credits")
-                        .font(.headline.bold())
+                        .font(.subheadline.bold())
                 }
-                
-                VStack(spacing: 4) {
+            }
+            .frame(height: 60) // Fixed height for icon display
+            
+            VStack(spacing: 2) {
+                if isSubscription {
+                    if premiumManager.hasActiveSubscription {
+                        Text("Active")
+                            .font(.headline.bold())
+                            .foregroundColor(.green)
+                    } else {
+                        Text(product.displayPrice)
+                            .font(.headline.bold())
+                            .foregroundColor(.primary)
+                    }
+                    
+                    Text("Unlimited roasts")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                } else {
                     Text(product.displayPrice)
-                        .font(.title2.bold())
+                        .font(.headline.bold())
                         .foregroundColor(.primary)
                     
                     Text(valueText)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
-                
-                // Value proposition
-                if creditsCount >= 30 {
-                    Text("Best Value!")
-                        .font(.caption.bold())
-                        .foregroundColor(.green)
-                } else if creditsCount >= 60 {
-                    Text("Super Saver!")
-                        .font(.caption.bold())
-                        .foregroundColor(.blue)
+            }
+            .frame(height: 40) // Fixed height for price section
+            
+            // Value proposition
+            VStack {
+                if isSubscription {
+                    if premiumManager.hasActiveSubscription {
+                        Text("Subscribed!")
+                            .font(.caption.bold())
+                            .foregroundColor(.green)
+                    } else {
+                        Text("Best Deal!")
+                            .font(.caption.bold())
+                            .foregroundColor(.gold)
+                    }
+                } else {
+                    if creditsCount >= 60 {
+                        Text("Super Saver!")
+                            .font(.caption.bold())
+                            .foregroundColor(.blue)
+                    } else if creditsCount >= 30 {
+                        Text("Best Value!")
+                            .font(.caption.bold())
+                            .foregroundColor(.green)
+                    } else {
+                        // Invisible spacer to maintain consistent height
+                        Text("PLACEHOLDER")
+                            .font(.caption.bold())
+                            .opacity(0)
+                    }
                 }
             }
-            .padding(.vertical, 16)
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 160)
-            .background(.white.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(
-                        isPopular ?
-                            LinearGradient(colors: [.green, .green.opacity(0.5)], startPoint: .topLeading, endPoint: .bottomTrailing) :
-                            LinearGradient(colors: [.clear], startPoint: .topLeading, endPoint: .bottomTrailing),
-                        lineWidth: 2
-                    )
-            )
-            .shadow(
-                color: isPopular ? .green.opacity(0.2) : .clear,
-                radius: isPopular ? 8 : 0,
-                x: 0,
-                y: 4
-            )
+            .frame(height: 16) // Fixed height for value prop
         }
-        .buttonStyle(.plain)
-        .scaleEffect(1.0)
-        .animation(.spring(response: 0.3), value: isPopular)
+        .padding(.vertical, 12)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, minHeight: 180, maxHeight: 180) // Fixed height
+        .background(
+            backgroundGradient
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(borderGradient, lineWidth: 2)
+        )
+        .shadow(
+            color: shadowColor,
+            radius: 8,
+            x: 0,
+            y: 4
+        )
+    }
+    
+    private var backCard: some View {
+        VStack(spacing: 6) {
+            // Header
+            HStack {
+                Text("Pro Benefits")
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(
+                        LinearGradient(colors: [.gold, .orange], startPoint: .leading, endPoint: .trailing)
+                    )
+                    .clipShape(Capsule())
+                
+                Spacer()
+                
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.8)) {
+                        animate3d = false
+                    }
+                }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundColor(.gold)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top)
+           
+            Spacer()
+            
+            // Benefits list
+            VStack(alignment: .leading, spacing: 4) {
+                BenefitRow(icon: "infinity", text: "Unlimited roasts")
+                BenefitRow(icon: "paintpalette.fill", text: "All premium themes")
+            }
+          
+            
+           Spacer()
+            
+            VStack(spacing: 4) {
+                Text("Cancel anytime")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                
+                Text("Tap to subscribe")
+                    .font(.caption.bold())
+                    .foregroundColor(.gold)
+            }
+            .padding(.bottom)
+          
+        }
+        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 180, maxHeight: 180)
+        .background(
+            LinearGradient(colors: [.gold.opacity(0.2), .orange.opacity(0.15)], startPoint: .top, endPoint: .bottom)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(
+                    LinearGradient(colors: [.gold, .orange], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 2
+                )
+        )
+        .shadow(
+            color: .gold.opacity(0.3),
+            radius: 8,
+            x: 0,
+            y: 4
+        )
+        .onTapGesture {
+            onPurchase()
+        }
+    }
+    
+    // Background gradient depends on subscription state and product type
+    private var backgroundGradient: LinearGradient {
+        if isSubscription {
+            if premiumManager.hasActiveSubscription {
+                return LinearGradient(colors: [.green.opacity(0.2), .green.opacity(0.1)], startPoint: .top, endPoint: .bottom)
+            } else {
+                return LinearGradient(colors: [.gold.opacity(0.15), .orange.opacity(0.1)], startPoint: .top, endPoint: .bottom)
+            }
+        } else {
+            return LinearGradient(colors: [.white.opacity(0.08)], startPoint: .top, endPoint: .bottom)
+        }
+    }
+    
+    private var borderGradient: LinearGradient {
+        if isSubscription {
+            return LinearGradient(colors: [.gold, .orange], startPoint: .topLeading, endPoint: .bottomTrailing)
+        } else {
+            if creditsCount == 30 {
+                return LinearGradient(colors: [.green, .green.opacity(0.5)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            } else {
+                return LinearGradient(colors: [.clear], startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+    }
+    
+    private var shadowColor: Color {
+        if isSubscription {
+            return .gold.opacity(0.3)
+        } else {
+            return creditsCount == 30 ? .green.opacity(0.2) : .clear
+        }
     }
 }
+
+// MARK: - 3D Flip Effect
+struct FlipEffect: GeometryEffect {
+    var animatableData: Double {
+        get { angle }
+        set { angle = newValue }
+    }
+    
+    @Binding var flipped: Bool
+    var angle: Double
+    let axis: (x: CGFloat, y: CGFloat)
+    
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        DispatchQueue.main.async {
+            self.flipped = self.angle >= 90 && self.angle < 270
+        }
+        
+        let tweakedAngle = flipped ? -180 + angle : angle
+        let a = CGFloat(Angle(degrees: tweakedAngle).radians)
+        
+        var transform3d = CATransform3DIdentity
+        transform3d.m34 = -1/max(size.width, size.height)
+        
+        transform3d = CATransform3DRotate(transform3d, a, axis.x, axis.y, 0)
+        transform3d = CATransform3DTranslate(transform3d, -size.width/2.0, -size.height/2.0, 0)
+        
+        let affineTransform = ProjectionTransform(CGAffineTransform(translationX: size.width/2.0, y: size.height/2.0))
+        
+        return ProjectionTransform(transform3d).concatenating(affineTransform)
+    }
+}
+
+// MARK: - Benefit Row Component
+struct BenefitRow: View {
+    let icon: String
+    let text: String
+    
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.caption)
+                .foregroundColor(.gold)
+                .frame(width: 12)
+            
+            Text(text)
+                .font(.caption2)
+                .foregroundColor(.white)
+            
+            Spacer()
+        }
+    }
+}
+
+
+
+
+
 
 // MARK: - Mini Theme Card Component
 struct MiniThemeCard: View {
@@ -1644,120 +2138,315 @@ struct FeatureRow: View {
     }
 }
 
-// MARK: - History Screen (Enhanced)
+// MARK: - History Screen (Grid Layout with Modal Detail)
 struct HistoryScreen: View {
     @EnvironmentObject var store: RoastStore
     
+    // For modal presentation of selected roast
+    @State private var selectedItem: RoastItem? = nil
+    
+    // Define grid columns
+    private let columns: [GridItem] = Array(repeating: .init(.flexible(), spacing: 12), count: 3)
+    
+    // Color palette for borders based on index
+    private let borderColors: [Color] = [
+        .orange, .red, .yellow, .green, .purple, .blue, .pink, .mint, .indigo
+    ]
+    
     var body: some View {
         NavigationView {
-            List {
-                if store.history.isEmpty {
-                    ContentUnavailableView("No roasts yet", systemImage: "flame", description: Text("Cook one up on the Create tab."))
-                        .listRowBackground(Color.clear)
-                } else {
-                    ForEach(store.history) { item in
-                        HistoryCard(item: item)
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
+            if store.history.isEmpty {
+                ContentUnavailableView("No roasts yet", systemImage: "flame", description: Text("Cook one up on the Create tab."))
+                    .padding()
+                    .navigationTitle("🔥 Roast History")
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 16) {
+                        ForEach(Array(store.history.enumerated()), id: \.element.id) { idx, item in
+                            HistoryGridCard(
+                                item: item,
+                                borderColor: borderColors[idx % borderColors.count]
+                            )
+                            .onTapGesture {
+                                selectedItem = item
+                            }
+                        }
                     }
-                    .onDelete { idx in store.history.remove(atOffsets: idx) }
+                    .padding(16)
+                }
+                .navigationTitle("🔥 Roast History")
+                .sheet(item: $selectedItem) { item in
+                    RoastGridDetailOverlay(item: item)
                 }
             }
-            .listStyle(.plain)
-            .navigationTitle("🔥 Roast History")
         }
     }
 }
 
-struct HistoryCard: View {
-    @EnvironmentObject private var store: RoastStore
-    
+// MARK: - History Grid Card
+struct HistoryGridCard: View {
     let item: RoastItem
+    let borderColor: Color
     
-    @State private var saving = false
+    // Move the date calculation logic here
+    private var daysSinceCreation: String {
+        let daysAgo = Calendar.current.dateComponents([.day], from: item.date, to: Date()).day ?? 0
+        if daysAgo == 0 {
+            return "0"
+        } else {
+            return "-\(daysAgo)"
+        }
+    }
     
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        ZStack(alignment: .topTrailing) {
             if let data = item.imageJPEGData, let ui = UIImage(data: data) {
                 Image(uiImage: ui)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 80, height: 80)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .shadow(radius: 3)
+                    .frame(width: 120, height: 120)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(borderColor.opacity(0.8), lineWidth: 3)
+                    )
+                    .shadow(radius: 6)
             } else {
-                RoundedRectangle(cornerRadius: 12)
+                RoundedRectangle(cornerRadius: 16)
                     .fill(Color.gray.opacity(0.2))
-                    .frame(width: 80, height: 80)
+                    .frame(width: 120, height: 120)
                     .overlay(
                         Image(systemName: "photo")
                             .font(.largeTitle)
                             .foregroundColor(.gray)
                     )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(borderColor.opacity(0.8), lineWidth: 3)
+                    )
+                    .shadow(radius: 6)
             }
             
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    HStack(spacing: 6) {
-                        Text(item.theme.emoji)
-                        Text(item.theme.rawValue)
-                            .font(.caption.bold())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(.white.opacity(0.1))
-                            .clipShape(Capsule())
-                    }
-                    
-                    Spacer()
-                    
-                    HStack(spacing: 4) {
-                        Text(item.intensity.emoji)
-                        Text(item.date.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+            // Now just use the computed property
+            Text(daysSinceCreation)
+                .font(.caption2.bold())
+                .foregroundColor(.white)
+                .padding(4)
+                .background(borderColor)
+                .clipShape(Circle())
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(0.8), lineWidth: 1)
+                )
+                .offset(x: -3, y: 3)
+                .padding(8)
+        }
+        .frame(width: 120, height: 120)
+        .contentShape(RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+// MARK: - Roast Grid Detail Overlay
+struct RoastGridDetailOverlay: View {
+    @Environment(\.dismiss) var dismiss
+    let item: RoastItem
+    
+    @State private var copyAllSuccess = false
+    @State private var copySuccessIndex: Int? = nil
+    
+    var body: some View {
+        NavigationView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("🔥 Roasts (\(item.texts.count))")
+                    .font(.title3.bold())
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                
+                if let data = item.imageJPEGData, let ui = UIImage(data: data) {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(height: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .shadow(radius: 6)
+                        .padding(.bottom, 6)
                 }
                 
-                Text(item.text)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Theme:").bold()
+                        Text("\(item.theme.emoji) \(item.theme.rawValue)")
+                    }
+                    if !item.texts.isEmpty {
+                        HStack {
+                            Text("Date:").bold()
+                            Text(item.date.formatted(date: .abbreviated, time: .shortened))
+                        }
+                    }
+                }
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 8)
+                
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ForEach(item.texts.indices, id: \.self) { idx in
+                            roastCard(index: idx)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+                
+                Button(action: {
+                    let allText = item.texts.joined(separator: "\n\n")
+                    UIPasteboard.general.string = allText
+                    withAnimation {
+                        copyAllSuccess = true
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        withAnimation {
+                            copyAllSuccess = false
+                        }
+                    }
+                }) {
+                    HStack {
+                        Image(systemName: copyAllSuccess ? "checkmark.circle.fill" : "doc.on.doc")
+                        Text(copyAllSuccess ? "Copied All!" : "Copy All Roasts")
+                            .bold()
+                    }
+                    .foregroundColor(copyAllSuccess ? .green : .orange)
+                    .padding()
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16)
+                            .fill(copyAllSuccess ? Color.green.opacity(0.2) : Color.orange.opacity(0.2))
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 20)
             }
-            
-            Spacer()
-            
-            Button(action: saveRoastImage) {
-                if saving {
-                    ProgressView()
-                        .progressViewStyle(CircularProgressViewStyle(tint: .orange))
-                        .frame(width: 30, height: 30)
-                } else {
-                    Image(systemName: "square.and.arrow.down")
-                        .font(.title3)
-                        .foregroundColor(.orange)
-                        .frame(width: 30, height: 30)
+            .padding(16)
+            .background(
+                LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.95)], startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            )
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Close") {
+                        dismiss()
+                    }
                 }
             }
-            .buttonStyle(.plain)
-            .disabled(saving)
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .padding()
-        .background(.white.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
     
-    private func saveRoastImage() {
-        guard !saving else { return }
-        saving = true
-        
-        Task {
-            let renderer = ImageRenderer(content: MemeCard(image: item.imageJPEGData.flatMap { UIImage(data: $0) }, text: item.text).frame(width: 1080, height: 1350))
-            if let img = renderer.uiImage {
-                ShareSheet.present(items: [img])
+    @ViewBuilder
+    func roastCard(index: Int) -> some View {
+        let text = item.texts[index]
+        VStack(alignment: .leading, spacing: 6) {
+            Text(text)
+                .font(.callout)
+                .foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            
+            HStack(spacing: 12) {
+                Button(action: {
+                    UIPasteboard.general.string = text
+                    withAnimation {
+                        copySuccessIndex = index
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        withAnimation {
+                            if copySuccessIndex == index {
+                                copySuccessIndex = nil
+                            }
+                        }
+                    }
+                }) {
+                    Label(copySuccessIndex == index ? "Copied!" : "Copy", systemImage: copySuccessIndex == index ? "checkmark.circle.fill" : "doc.on.doc")
+                        .foregroundColor(copySuccessIndex == index ? .green : .orange)
+                }
+                .buttonStyle(PlainButtonStyle())
+                
+                Spacer()
             }
-            await MainActor.run {
-                saving = false
+            .font(.caption)
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .shadow(radius: 6)
+    }
+}
+
+
+
+// MARK: - Single roast text row with flame icon, expand/collapse, and copy button
+struct RoastTextRow: View {
+    let index: Int
+    let text: String
+    let isExpanded: Bool
+    let onTap: () -> Void
+    
+    @Binding var copySuccessIndex: Int?
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button(action: onTap) {
+                    Image(systemName: "flame.fill")
+                        .foregroundColor(isExpanded ? .orange : .gray.opacity(0.7))
+                        .imageScale(.medium)
+                        .scaleEffect(isExpanded ? 1.2 : 1.0)
+                        .animation(.spring(), value: isExpanded)
+                        .accessibilityLabel("Toggle roast \(index+1)")
+                }
+                .buttonStyle(.plain)
+                
+                Text("Roast #\(index + 1)")
+                    .font(.caption.bold())
+                    .foregroundColor(isExpanded ? .orange : .white.opacity(0.85))
+                
+                Spacer()
+                
+                if isExpanded {
+                    Button(action: {
+                        UIPasteboard.general.string = text
+                        withAnimation {
+                            copySuccessIndex = index
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                            withAnimation {
+                                if copySuccessIndex == index {
+                                    copySuccessIndex = nil
+                                }
+                            }
+                        }
+                    }) {
+                        Label(copySuccessIndex == index ? "Copied!" : "Copy", systemImage: copySuccessIndex == index ? "checkmark.circle.fill" : "doc.on.doc")
+                            .foregroundColor(copySuccessIndex == index ? .green : .orange)
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+                }
+            }
+            
+            if isExpanded {
+                Text(text)
+                    .font(.callout)
+                    .foregroundColor(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 30)
+                    .transition(.opacity.combined(with: .slide))
             }
         }
+        .padding(8)
+        .background(Color.white.opacity(isExpanded ? 0.12 : 0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -1768,12 +2457,12 @@ struct AboutScreen: View {
             ScrollView {
                 VStack(spacing: 24) {
                     VStack(spacing: 16) {
-                        Image(systemName: "flame.fill")
-                            .font(.system(size: 80))
-                            .foregroundStyle(.orange.gradient)
+                       
+                     AnimatedFlameView()
+                        .frame(height: 100)
                         
                         Text("RoastForge")
-                            .font(.system(size: 42, weight: .black, design: .rounded))
+                            .font(.custom("NeueHaasDisplay-Bold", size: 42))
                         
                         Text("The ultimate AI-powered roasting companion")
                             .font(.title3)
@@ -1852,7 +2541,7 @@ final class OpenAIService {
     static let shared = OpenAIService()
 
     // For production, use environment variable or backend proxy
-   //MARK: API
+    private let apiKey: String = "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"
     private let chatURL = URL(string: "https://api.openai.com/v1/chat/completions")!
 
     func generateRoast(prompt: String, imageData: Data?) async throws -> String {
@@ -2018,7 +2707,7 @@ struct MemeCard: View {
             ], startPoint: .top, endPoint: .bottom)
             VStack(alignment: .leading, spacing: 8) {
                 Text(text)
-                    .font(.system(size: 26, weight: .black, design: .rounded))
+                    .font(.custom("NeueHaasDisplay-Bold", size: 26))
                     .foregroundColor(.white)
                     .shadow(radius: 4)
             }
@@ -2162,10 +2851,15 @@ extension Color {
     - Price: $2.99
     - Description: "Unlock all premium roast themes!"
  
- 5. roastforge.subscription.monthly
+ 5. roastforge.subscription.weekly
     - Type: Auto-Renewable Subscription
-    - Price: $2.99/month
-    - Description: "RoastForge Pro - Unlimited roasts & premium features"
+    - Price: $0.99/week
+    - Description: "RoastForge Pro Weekly - Unlimited roasts & premium features"
+ 
+ 6. roastforge.subscription.yearly
+    - Type: Auto-Renewable Subscription
+    - Price: $9.99/year
+    - Description: "RoastForge Pro Yearly - Best value subscription"
 */
 
 // MARK: - Usage Instructions & Setup Guide
@@ -2180,7 +2874,7 @@ extension Color {
  2. APP STORE CONNECT SETUP:
     - Create products with the IDs listed above
     - Configure pricing for your target markets
-    - Set up subscription groups for Pro subscription
+    - Set up subscription groups for Pro subscription (weekly, yearly)
     - Add screenshots and app store metadata
  
  3. TESTING:
@@ -2399,6 +3093,119 @@ class NotificationManager {
         let request = UNNotificationRequest(identifier: "seasonal_\(theme.rawValue)", content: content, trigger: trigger)
         
         UNUserNotificationCenter.current().add(request)
+    }
+}
+
+// MARK: - RoastSummonPhrases for loading overlay phrases
+struct RoastSummonPhrases {
+    static let all: [String] = [
+        "Summoning devastating burns...",
+        "Reputation demolition in progress...",
+        "Igniting the roast furnace...",
+        "Loading savage comebacks...",
+        "Heating up the burn chamber...",
+        "Forging the ultimate diss...",
+        "Fueling the flame thrower...",
+        "Lighting the fire of destruction...",
+        "Crafting crispy comebacks...",
+        "Melting egos with style...",
+        "Brewing the perfect burn...",
+        "Polishing the punchlines...",
+        "Sharpening the sarcastic sword...",
+        "Preparing the scorching sarcasm...",
+        "Charging the zinger cannon...",
+        "Lacing insults with wit...",
+        "Heating the verbal stove...",
+        "Baking the brutal bars...",
+        "Mixing the perfect insult stew...",
+        "Setting tongues ablaze...",
+        "Roasting to perfection...",
+        "Kindling the fiery wit...",
+        "Loading the snark artillery...",
+        "Firing up the jabs...",
+        "Whipping up the savage sauce...",
+        "Fanning the flames of folly...",
+        "Cooking up catastrophic comebacks...",
+        "Unleashing the zesty zingers...",
+        "Spicing the roast recipe...",
+        "Throwing shade with flare...",
+        "Igniting verbal fireworks...",
+        "Crafting crispy critiques...",
+        "Charging the sass battery...",
+        "Heating up the witty forge...",
+        "Blazing the insult trail...",
+        "Mixing sarcasm and spice...",
+        "Sharpening the roast daggers...",
+        "Cooking insults on high heat...",
+        "Unleashing the snark storm...",
+        "Charging the burn bazooka...",
+        "Prepping fiery punchlines...",
+        "Loadin’ the burn blaster...",
+        "Heating up the roast engine...",
+        "Baking burns with care...",
+        "Setting the sarcasm meter high...",
+        "Mixing verbal venom...",
+        "Forging flames of funny...",
+        "Firing sizzling shots...",
+        "Polishing the witty blade...",
+        "Lighting the roast rocket...",
+        "Preparing playful punches...",
+        "Cooking up a storm of burns...",
+        "Spinning the spit of sarcasm...",
+        "Stoking the fire of fun...",
+        "Loading lexical lava...",
+        "Firing up the quip cannon...",
+        "Sharpening the insult lance...",
+        "Brewing bitter banter...",
+        "Charging the joke generator...",
+        "Heating up the comeback kiln...",
+        "Roasting with ruthless relish...",
+        "Lighting the spicy fuse...",
+        "Mixing the meme mortar...",
+        "Crafting clever comebacks...",
+        "Charging the flame forge...",
+        "Firing the razor wit...",
+        "Cooking with brutal honesty...",
+        "Unleashing the insult inferno...",
+        "Polishing the savage spear...",
+        "Heating the humor hearth...",
+        "Loadin’ the burn bazooka...",
+        "Igniting the laugh launcher...",
+        "Brewing the beast of burns...",
+        "Sharpening the sarcastic spear...",
+        "Preparing the witty whip...",
+        "Firing the flame gun...",
+        "Cooking the crispy comebacks...",
+        "Mixing insult ingredients...",
+        "Kindling the fiery fun...",
+        "Loading the zinger zapper...",
+        "Heating the humor furnace...",
+        "Charging the jab generator...",
+        "Polishing the punch tool...",
+        "Igniting the roast reactor...",
+        "Brewing bite-sized burns...",
+        "Firing up the funny furnace...",
+        "Sharpening the silly sword...",
+        "Cooking the clever burns...",
+        "Loading the sass cannon...",
+        "Heating up hilarious hits...",
+        "Preparing the roast rocket...",
+        "Charging the humor harpoon...",
+        "Fanning the flames of fun...",
+        "Mixing hot takes...",
+        "Igniting the insult incinerator...",
+        "Crafting the cutting quip...",
+        "Blazing the burn brigade...",
+        "Preparing to roast and toast...",
+        "Heating up the humor hub...",
+        "Loading the laugh launcher...",
+        "Sharpening the snark sword...",
+        "Cooking up crispy comebacks...",
+        "Firing the funny flamethrower..."
+    ]
+    
+    static func random() -> String {
+        all.randomElement() ?? "Summoning devastating burns..."
     }
 }
 

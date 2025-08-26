@@ -1,0 +1,15 @@
+{
+  "originHash" : "d69181d6f7ac7ed194c92e0176df9478348a6d43402119f2976529fc28c9cdd8",
+  "pins" : [
+    {
+      "identity" : "vortex",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/twostraws/Vortex.git",
+      "state" : {
+        "revision" : "26e036c4f04efcc019c95d43bfeffeaefbef3c99",
+        "version" : "1.0.3"
+      }
+    }
+  ],
+  "version" : 3
+}

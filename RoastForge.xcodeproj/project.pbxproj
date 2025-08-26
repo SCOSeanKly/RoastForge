@@ -6,13 +6,30 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		3E2AA6C12E5CA887009E654C /* Vortex in Frameworks */ = {isa = PBXBuildFile; productRef = 3E2AA6C02E5CA887009E654C /* Vortex */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
 		3E0C83912E5C620400DEEAD0 /* RoastForge.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RoastForge.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		3E2AA6A72E5CA5EF009E654C /* Exceptions for "RoastForge" folder in "RoastForge" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 3E0C83902E5C620400DEEAD0 /* RoastForge */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		3E0C83932E5C620400DEEAD0 /* RoastForge */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				3E2AA6A72E5CA5EF009E654C /* Exceptions for "RoastForge" folder in "RoastForge" target */,
+			);
 			path = RoastForge;
 			sourceTree = "<group>";
 		};
@@ -23,6 +40,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				3E2AA6C12E5CA887009E654C /* Vortex in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -65,6 +83,7 @@
 			);
 			name = RoastForge;
 			packageProductDependencies = (
+				3E2AA6C02E5CA887009E654C /* Vortex */,
 			);
 			productName = RoastForge;
 			productReference = 3E0C83912E5C620400DEEAD0 /* RoastForge.app */;
@@ -94,6 +113,9 @@
 			);
 			mainGroup = 3E0C83882E5C620400DEEAD0;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				3E2AA6BF2E5CA887009E654C /* XCRemoteSwiftPackageReference "Vortex" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 3E0C83922E5C620400DEEAD0 /* Products */;
 			projectDirPath = "";
@@ -256,6 +278,8 @@
 				DEVELOPMENT_TEAM = V53QHKZTNF;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = RoastForge/Info.plist;
+				INFOPLIST_KEY_NSCameraUsageDescription = "We need access to the camera so that you can use the camera to add a photograph";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -285,6 +309,8 @@
 				DEVELOPMENT_TEAM = V53QHKZTNF;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = RoastForge/Info.plist;
+				INFOPLIST_KEY_NSCameraUsageDescription = "We need access to the camera so that you can use the camera to add a photograph";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -326,6 +352,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		3E2AA6BF2E5CA887009E654C /* XCRemoteSwiftPackageReference "Vortex" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/twostraws/Vortex.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.0.3;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		3E2AA6C02E5CA887009E654C /* Vortex */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 3E2AA6BF2E5CA887009E654C /* XCRemoteSwiftPackageReference "Vortex" */;
+			productName = Vortex;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 3E0C83892E5C620400DEEAD0 /* Project object */;
 }
