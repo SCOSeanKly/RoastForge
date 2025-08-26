@@ -217,6 +217,7 @@ class PremiumManager: NSObject, ObservableObject {
         "roastforge.credits.10",
         "roastforge.credits.30",
         "roastforge.credits.60",
+        "roastforge.credits.200",
         "roastforge.themes.premium",
         "roastforge.subscription.weekly",
         "roastforge.subscription.monthly",
@@ -308,6 +309,8 @@ class PremiumManager: NSObject, ObservableObject {
             if purchased { addCredits(30) }
         case "roastforge.credits.60":
             if purchased { addCredits(60) }
+        case "roastforge.credits.200":
+            if purchased { addCredits(200) }
         default:
             break
         }
@@ -1343,7 +1346,7 @@ struct StoreScreen: View {
                     header
                     
                     // Debug info to see what's happening
-               //     debugSection
+                    debugSection
                     
                     if premiumManager.products.isEmpty {
                         loadingView
@@ -1881,16 +1884,20 @@ struct CreditProductCard: View {
                             .foregroundColor(.gold)
                     }
                 } else {
-                    if creditsCount >= 60 {
+                    
+                    if creditsCount == 200 {
+                        Text("Mega Savings!")
+                            .font(.caption.bold())
+                            .foregroundColor(.orange)
+                    } else if creditsCount >= 60 {
                         Text("Super Saver!")
                             .font(.caption.bold())
                             .foregroundColor(.blue)
                     } else if creditsCount >= 30 {
-                        Text("Best Value!")
+                        Text("Great Value!")
                             .font(.caption.bold())
                             .foregroundColor(.green)
                     } else {
-                        // Invisible spacer to maintain consistent height
                         Text("PLACEHOLDER")
                             .font(.caption.bold())
                             .opacity(0)
@@ -2565,11 +2572,7 @@ struct AboutScreen: View {
                     }
                     
                     VStack(spacing: 8) {
-                        Text("Made with 🔥 and SwiftUI")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        
-                        Text("Version 1.0.0")
+                        Text(versionString)
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -2579,6 +2582,12 @@ struct AboutScreen: View {
             .navigationTitle("About")
             .navigationBarTitleDisplayMode(.inline)
         }
+    }
+    
+    private var versionString: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    return "Version \(version) (\(build))"
     }
 }
 
@@ -3299,5 +3308,6 @@ struct RoastSummonPhrases {
         onTap: {}
     )
 }
+
 
 
