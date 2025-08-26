@@ -1056,7 +1056,7 @@ struct CreateRoastScreen: View {
     private var actionButtonTitle: String {
         // If intensity is extreme, return the max phrase
         if intensity == .extreme {
-            return "Total Roast!"
+            return "Roast To Oblivion!"
         }
         
         // Base phrases by intensity level
@@ -2509,6 +2509,10 @@ struct RoastTextRow: View {
 
 // MARK: - About Screen (Enhanced)
 struct AboutScreen: View {
+    
+    private let privacyPolicyURL = URL(string: "https://showcreative.co.uk/privacy-policy.html")!
+    private let termsOfServiceURL = URL(string: "https://showcreative.co.uk/terms-of-use.html")!
+    
     var body: some View {
         NavigationView {
             ScrollView {
@@ -2545,8 +2549,19 @@ struct AboutScreen: View {
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                     
                     GroupBox("Privacy & Safety") {
-                        Text("RoastForge is designed for fun, friendly roasting between friends. We use AI to ensure content stays playful and never crosses into harassment or hate speech. Always get consent before roasting friends' photos, and remember - the best roasts come from love! 💕")
-                            .font(.subheadline)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("RoastForge is designed for fun, friendly roasting between friends. We use AI to ensure content stays playful and never crosses into harassment or hate speech. Always get consent before roasting friends' photos, and remember - the best roasts come from love! 💕")
+                                .font(.subheadline)
+                            
+                            VStack(alignment: .leading, spacing: 4) {
+                                Link("Privacy Policy", destination: privacyPolicyURL)
+                                    .font(.caption)
+                                    .foregroundColor(.accentColor)
+                                Link("Terms of Use", destination: termsOfServiceURL)
+                                    .font(.caption)
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
                     }
                     
                     VStack(spacing: 8) {
@@ -3284,4 +3299,5 @@ struct RoastSummonPhrases {
         onTap: {}
     )
 }
+
 
